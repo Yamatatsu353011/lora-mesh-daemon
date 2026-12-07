@@ -17,6 +17,7 @@ class SlottedAloha:
         guard_sec: float,
         enabled: bool = True,
         tx_slot: int = None,
+        tx_start_window_sec: float = None,
     ):
 
         self.enabled = enabled
@@ -94,6 +95,15 @@ class SlottedAloha:
             )
 
         self.tx_slot = tx_slot
+
+        # Limit TX initiation to the beginning of the assigned slot.
+        # This does not measure RF airtime; configure SLOT_SEC long enough
+        # for the longest on-air packet and radio turnaround time.
+        if tx_start_window_sec is None:
+            tx_start_window_sec = getattr(config, "TX_START_WINDOW_SEC", 0.05)
+        self.tx_start_window_sec = float(tx_start_window_sec)
+        if not 0 < self.tx_start_window_sec <= self.slot_sec - 2 * self.guard_sec:
+            raise ValueError("invalid TX_START_WINDOW_SEC")
 
         self.current_frame = None
 
@@ -208,6 +218,11 @@ class SlottedAloha:
                 - self.guard_sec
             )
         ):
+            return False
+
+        # Do not start late in the slot.  A delayed call to
+        # send_binary_payload would otherwise spill into later slots.
+        if offset >= self.guard_sec + self.tx_start_window_sec:
             return False
 
         return True
