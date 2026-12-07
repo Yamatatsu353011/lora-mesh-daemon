@@ -17,39 +17,37 @@ MONITOR_DATA_ID = "POS"
 
 
 def make_position_reply(r, sequence):
-    raw = r.get(config.REDIS_GPS_STATE_KEY)
+    # Test mode: use configured coordinates without requiring a GPS Fix.
+    # This also avoids accidentally transmitting stale historical GPS state.
+    if getattr(config, "USE_DUMMY_GPS", False):
+        lat = float(config.DUMMY_LAT)
+        lon = float(config.DUMMY_LON)
+    else:
+        raw = r.get(config.REDIS_GPS_STATE_KEY)
 
-    if not raw:
-        print(
-            "[POSITION-SKIP] GPS state unavailable",
-            flush=True,
-        )
-        return None
+        if not raw:
+            print("[POSITION-SKIP] GPS state unavailable", flush=True)
+            return None
 
-    state = json.loads(raw)
+        state = json.loads(raw)
+        if state.get("source") != "gps":
+            print("[POSITION-SKIP] position is not from real GPS", flush=True)
+            return None
 
-    if state.get("source") != "gps":
-        print(
-            "[POSITION-SKIP] position is not from real GPS",
-            flush=True,
-        )
-        return None
+        lat = float(state["lat"])
+        lon = float(state["lon"])
 
-    lat = float(state["lat"])
-    lon = float(state["lon"])
+        updated_at = float(state["updated_at"])
+        age = time.time() - updated_at
+        if age < -5.0 or age > GPS_MAX_AGE_SEC:
+            print(
+                f"[POSITION-SKIP] GPS state stale (age={age:.1f}s)",
+                flush=True,
+            )
+            return None
 
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("latitude/longitude out of range")
-
-    updated_at = float(state["updated_at"])
-    age = time.time() - updated_at
-
-    if age < -5.0 or age > GPS_MAX_AGE_SEC:
-        print(
-            f"[POSITION-SKIP] GPS state stale (age={age:.1f}s)",
-            flush=True,
-        )
-        return None
 
     bst_id, bit_len = BSTIDEncoder.encode(
         lon, lat, None, None,
@@ -80,11 +78,6 @@ def main():
             "NODE_ROLE must be MOBILE on the sender"
         )
 
-    if config.USE_DUMMY_GPS:
-        raise RuntimeError(
-            "MOBILE must use real GPS"
-        )
-
     if SEND_INTERVAL_SEC <= 0:
         raise ValueError(
             "SEND_INTERVAL_SEC must be positive"
@@ -102,7 +95,8 @@ def main():
     sequence = int(time.time() * 1000)
 
     print(
-        f"[POSITION-SENDER] started node={config.OWN_ID}",
+        f"[POSITION-SENDER] started node={config.OWN_ID} "
+        f"mode={'dummy' if config.USE_DUMMY_GPS else 'gps'}",
         flush=True,
     )
 
