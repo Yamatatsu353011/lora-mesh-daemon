@@ -26,6 +26,11 @@ class Routing:
         self.duplicate_suppressor = DuplicateSuppressor(
             retention_sec=180.0
         )
+        # Allow a manually retransmitted business P through a RELAY after a
+        # delay, even when its normal 180-second dedup key still exists.
+        # 2 RF copies in adjacent frames remain suppressed.
+        self._last_order_reply_relay_at = {}
+        self._order_reply_retry_interval_sec = 6.0
 
 
     # ============================================================
@@ -253,11 +258,39 @@ class Routing:
         # Duplicate Suppression
         # --------------------------------------------------------
 
-        if self.duplicate_suppressor.is_duplicate(
-            self._dedup_message_type(packet),
+        dedup_type = self._dedup_message_type(packet)
+        is_duplicate = self.duplicate_suppressor.is_duplicate(
+            dedup_type,
             packet.pkt_id,
-        ):
+        )
 
+        # The original P and its second RF copy are normally deduplicated.
+        # If a human explicitly retransmits the *same* unconfirmed P later,
+        # a relay must be able to forward it again.  Never repeat business
+        # processing on BASE: the existing reply_received NX guard remains.
+        is_relay_business_reply = (
+            getattr(config, "NODE_ROLE", None) == "RELAY"
+            and packet.msg_type == "REPLY"
+            and isinstance(packet.data_id, str)
+            and re.fullmatch(r"[PC]\d{2}:\d+:[0-9A-Z]+:[0-9A-Z]+", packet.data_id)
+            is not None
+        )
+        if is_relay_business_reply:
+            key = (dedup_type, packet.pkt_id)
+            now = time.monotonic()
+            if is_duplicate:
+                last = self._last_order_reply_relay_at.get(key, now)
+                if now - last < self._order_reply_retry_interval_sec:
+                    return
+                print(f"[ORDER-BUSINESS-RETRY-RELAY] id={packet.pkt_id} data={packet.data_id}", flush=True)
+            self._last_order_reply_relay_at[key] = now
+            # Avoid accumulating unlimited keys in a long-running relay.
+            if len(self._last_order_reply_relay_at) > 2048:
+                self._last_order_reply_relay_at = {
+                    k: t for k, t in self._last_order_reply_relay_at.items()
+                    if now - t < 180.0
+                }
+        elif is_duplicate:
             return
 
 
@@ -1367,4 +1400,3 @@ class Routing:
             f"rx_count={rx_count}",
             flush=True,
         )
-
