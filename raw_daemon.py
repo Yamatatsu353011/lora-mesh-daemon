@@ -46,6 +46,7 @@ def main():
         slot_sec=config.SLOT_SEC,
         guard_sec=config.TX_GUARD_SEC,
         enabled=config.SLOTTED_ENABLED,
+        tx_start_window_sec=getattr(config, "TX_START_WINDOW_SEC", None),
     )
 
 
