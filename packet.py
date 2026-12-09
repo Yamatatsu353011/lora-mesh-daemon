@@ -12,6 +12,7 @@ MAX_PACKET_BYTES = 50
 # Wire-only marker for compact REPLY position notifications.
 # Application-level msg_type remains "REPLY" and data_id remains "POS".
 POS_REPLY_TYPE_BYTE = 2
+RPOS_REPLY_TYPE_BYTE = 4  # Compact position from a fixed RELAY
 
 # Coastal patrol detection notification.
 DETECTION_TYPE_BYTE = 3
@@ -44,7 +45,7 @@ class Packet:
         # Layout: type(1), pkt_id_len(1), pkt_id(variable),
         #         start_bit_len(1), start_bst(10), ttl(1).
         # goal_bst, goal_bit_len, data_id and distance are omitted on wire.
-        if (self.msg_type == "REPLY" and self.data_id == "POS") or (
+        if (self.msg_type == "REPLY" and self.data_id in ("POS", "RPOS")) or (
             self.msg_type == "DETECTION" and self.data_id == "DET"
         ):
             pkt_id_bytes = self.pkt_id.encode("utf-8")
@@ -64,7 +65,8 @@ class Packet:
             packet = (
                 bytes([
                     POS_REPLY_TYPE_BYTE
-                    if self.msg_type == "REPLY"
+                    if self.msg_type == "REPLY" and self.data_id == "POS"
+                    else RPOS_REPLY_TYPE_BYTE if self.msg_type == "REPLY"
                     else DETECTION_TYPE_BYTE,
                     len(pkt_id_bytes),
                 ])
@@ -209,6 +211,7 @@ class Packet:
             if data[0] in (
                 POS_REPLY_TYPE_BYTE,
                 DETECTION_TYPE_BYTE,
+                RPOS_REPLY_TYPE_BYTE,
             ):
                 if len(data) < 15:
                     return None
@@ -257,7 +260,7 @@ class Packet:
                     data_id=(
                         "DET"
                         if is_detection
-                        else "POS"
+                        else "RPOS" if data[0] == RPOS_REPLY_TYPE_BYTE else "POS"
                     ),
                     ttl=ttl,
                     distance=0.0,
@@ -486,3 +489,4 @@ def make_reply_packet(
         ttl=ttl,
         distance=distance,
     )
+
