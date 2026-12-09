@@ -597,7 +597,7 @@ class Routing:
             self._handle_order_receipt(packet)
             return
 
-        if packet.data_id == "POS":
+        if packet.data_id in ("POS", "RPOS"):
             role = getattr(config, "NODE_ROLE", None)
 
             if role == "BASE":
@@ -728,6 +728,9 @@ class Routing:
 
         reply_id = f"{packet.pkt_id}:{responder36}:{seq36}"
 
+        # The P reply's start_bst is the RESPONDER BASE location, not the ASK origin.
+        self._save_base_reply_position(packet, responder, "REPLY_P")
+
         record = {
             "source": "LORA_ORDER_REPLY",
             "ask_pkt_id": packet.pkt_id,
@@ -833,6 +836,9 @@ class Routing:
                 flush=True,
             )
             return
+
+        # The C reply's start_bst is the original REQUESTER BASE location.
+        self._save_base_reply_position(packet, origin, "REPLY_C")
 
         raw = self.redis.get(
             f"lora:orders:received:{origin}:{packet.pkt_id}"
@@ -1238,6 +1244,47 @@ class Routing:
 
 
     # ============================================================
+    # Business REPLY(P/C) origin BASE position
+    # ============================================================
+
+    def _save_base_reply_position(self, packet: Packet, node_id: str, source: str) -> None:
+        """Register the true origin BASE. Never use pkt_id prefix for P replies."""
+        if getattr(config, "NODE_ROLE", None) != "BASE":
+            return
+        if not str(node_id).isdecimal():
+            return
+        try:
+            lon, lat, _, _ = BSTIDDecoder.decode(packet.start_bst, packet.start_bit_len)
+            lat, lon = float(lat), float(lon)
+            if not (math.isfinite(lat) and math.isfinite(lon)
+                    and -90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError("bad coordinates")
+        except (ValueError, TypeError, OverflowError) as exc:
+            print(f"[NODE-BASE-POS-SKIP] node={node_id} {exc}", flush=True)
+            return
+        except Exception as exc:
+            print(f"[NODE-BASE-POS-SKIP] decode node={node_id} {exc}", flush=True)
+            return
+        key = f"{getattr(config, 'REDIS_NODE_PREFIX', 'lora:nodes:')}{node_id}"
+        previous = self.redis.get(key)
+        try:
+            state = json.loads(previous) if previous else {}
+            if not isinstance(state, dict):
+                state = {}
+        except (TypeError, json.JSONDecodeError):
+            state = {}
+        state.update({
+            "node_id": str(node_id), "lat": lat, "lon": lon,
+            "bst_id_int": str(packet.start_bst),
+            "bst_bit_len": packet.start_bit_len,
+            "updated_at": time.time(), "packet_id": packet.pkt_id,
+            "source": source, "role": "BASE",
+        })
+        self.redis.set(key, json.dumps(state))
+        print(f"[NODE-BASE-POS] node={node_id} source={source} lat={lat:.8f} lon={lon:.8f}", flush=True)
+
+
+    # ============================================================
     # ASK送信元位置保存
     # ============================================================
 
@@ -1287,6 +1334,10 @@ class Routing:
             "lon": lon,
             "bst_id_int": str(packet.start_bst),
             "bst_bit_len": packet.start_bit_len,
+            "updated_at": time.time(),
+            "packet_id": packet.pkt_id,
+            "source": "ASK",
+            "role": "BASE",
         }
 
         key = f"lora:nodes:{node_id}"
@@ -1370,7 +1421,8 @@ class Routing:
             "bst_bit_len": packet.start_bit_len,
             "updated_at": time.time(),
             "packet_id": packet.pkt_id,
-            "source": "REPLY_POS",
+            "source": "REPLY_POS" if packet.data_id == "POS" else "REPLY_RPOS",
+            "role": "MOBILE" if packet.data_id == "POS" else "RELAY",
         }
 
         prefix = getattr(
