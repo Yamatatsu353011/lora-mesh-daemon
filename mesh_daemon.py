@@ -152,13 +152,14 @@ def process_order(r, routing, msg):
         # This is an at-most-once Redis enqueue, not delivery confirmation.
         with r.pipeline(transaction=True) as tx:
             tx.set(f"lora:orders:outgoing:{pkt_id}", json.dumps(mapping))
-            tx.lpush(config.REDIS_RAW_TX, payload_hex)
+            # Same encoded ASK twice; raw_daemon sends at most once per frame.
+            tx.lpush(config.REDIS_RAW_TX, payload_hex, payload_hex)
             tx.execute()
         routing.mark_sent(packet)
         print(
             f"[ORDER-ASK-QUEUED] order={order_id} pkt={pkt_id} "
             f"item={code} qty={qty} data_id={data_id} "
-            f"goal=({goal_lat:.7f},{goal_lon:.7f}) ttl={TTL} bytes={len(payload)}",
+            f"goal=({goal_lat:.7f},{goal_lon:.7f}) ttl={TTL} bytes={len(payload)} copies=2",
             flush=True,
         )
 
@@ -253,12 +254,13 @@ def process_offer(r, routing, msg):
     with r.pipeline(transaction=True) as tx:
         tx.set(offer_guard, reply_id)
         tx.set(f"lora:orders:reply_sent:{reply_id}", json.dumps(sent_record))
-        tx.lpush(config.REDIS_RAW_TX, payload.hex())
+        # Same encoded REPLY(P) twice; keep the same reply identity.
+        tx.lpush(config.REDIS_RAW_TX, payload.hex(), payload.hex())
         tx.execute()
     routing.mark_sent(packet)
     print(
         f"[ORDER-REPLY-QUEUED] ask={ask_pkt_id} reply={reply_id} item={item_code} "
-        f"accepted={qty} bytes={len(payload)} responder={config.OWN_ID}",
+        f"accepted={qty} bytes={len(payload)} responder={config.OWN_ID} copies=2",
         flush=True,
     )
 
@@ -321,12 +323,13 @@ def process_receipt(r, routing, msg):
         print(f"[ORDER-RECEIPT-DUP] reply={reply_id}", flush=True)
         return
     try:
-        r.lpush(config.REDIS_RAW_TX, payload.hex())
+        # Same encoded receipt REPLY(C) twice; guard prevents duplicate business events.
+        r.lpush(config.REDIS_RAW_TX, payload.hex(), payload.hex())
     except Exception:
         r.delete(guard)
         raise
     routing.mark_sent(packet)
-    print(f"[ORDER-RECEIPT-QUEUED] reply={reply_id} received={received} to={responder} bytes={len(payload)}", flush=True)
+    print(f"[ORDER-RECEIPT-QUEUED] reply={reply_id} received={received} to={responder} bytes={len(payload)} copies=2", flush=True)
 
 
 
@@ -593,5 +596,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
