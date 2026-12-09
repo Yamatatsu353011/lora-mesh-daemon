@@ -56,13 +56,15 @@ def make_position_reply(r, sequence):
         lon, lat, None, None,
         config.BST_ZOOM_X, config.BST_ZOOM_Y, 0, 0,
     )
+    role = str(config.NODE_ROLE).upper()
+    data_id = "RPOS" if role == "RELAY" else "POS"
     packet = make_reply_packet(
         pkt_id=f"{config.OWN_ID}-{sequence}",
         goal_bst=bst_id,
         goal_bit_len=bit_len,
         start_bst=bst_id,
         start_bit_len=bit_len,
-        data_id=MONITOR_DATA_ID,
+        data_id=data_id,
         ttl=MONITOR_TTL,
         distance=0.0,
     )
@@ -80,7 +82,7 @@ def queue_position(r, sequence, role):
         raise ValueError(f"POS payload too long: {len(payload)} > {payload_limit}")
     r.lpush(config.REDIS_RAW_TX, payload.hex())
     print(
-        f"[POSITION-QUEUE] role={role} id={packet.pkt_id} "
+        f"[POSITION-QUEUE] role={role} data={packet.data_id} id={packet.pkt_id} "
         f"lat={lat:.8f} lon={lon:.8f} bytes={len(payload)}",
         flush=True,
     )
@@ -151,3 +153,4 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("[POSITION-SENDER] stopped", flush=True)
+
