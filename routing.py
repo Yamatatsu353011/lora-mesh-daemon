@@ -193,21 +193,27 @@ class Routing:
     # Redis TX
     # ============================================================
 
-    def _send_packet(self, packet: Packet) -> None:
+    def _send_packet(self, packet: Packet, copies: int = 1) -> None:
         """
         Packet
           ↓ encode()
         bytes
           ↓ hex()
         Redis RAW_TX
+
+        copies=2 の場合は、同じパケットを2回分キューに登録する。
+        pkt_id・TTL・距離情報は2回とも同一。
         """
+
+        if copies not in (1, 2):
+            raise ValueError("copies must be 1 or 2")
 
         payload = packet.encode()
         payload_hex = payload.hex()
 
         self.redis.lpush(
             config.REDIS_RAW_TX,
-            payload_hex,
+            *([payload_hex] * copies),
         )
 
 
@@ -1163,8 +1169,11 @@ class Routing:
         # 次のノードが比較できるように距離を書き換える
         forward_packet.distance = local_distance
 
+        # ASK/REPLYは同一内容を2回送信キューへ登録する。
+        # POS/DETはここを通らず、従来どおり1回だけ中継する。
         self._send_packet(
-            forward_packet
+            forward_packet,
+            copies=2,
         )
 
         print(
@@ -1173,7 +1182,8 @@ class Routing:
             f"id={forward_packet.pkt_id} "
             f"prev={previous_distance:.2f} "
             f"local={local_distance:.2f} "
-            f"ttl={forward_packet.ttl}",
+            f"ttl={forward_packet.ttl} "
+            f"copies=2",
             flush=True,
         )
 
@@ -1357,3 +1367,4 @@ class Routing:
             f"rx_count={rx_count}",
             flush=True,
         )
+
