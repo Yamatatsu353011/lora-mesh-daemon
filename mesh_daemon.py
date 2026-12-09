@@ -249,6 +249,9 @@ def process_offer(r, routing, msg):
         "responder_node": str(config.OWN_ID), "reply_seq": seq36,
         "offer_id": offer_id, "item_no": ITEM_TO_NUM[item_code],
         "accepted_qty": qty,
+        # Reuse the exact same P packet on manual retransmission.  A retry is
+        # not another business offer and must not receive a new reply_seq.
+        "payload_hex": payload.hex(),
     }
     # Atomically save the reply's identity and queue the radio payload.
     with r.pipeline(transaction=True) as tx:
@@ -264,6 +267,71 @@ def process_offer(r, routing, msg):
         flush=True,
     )
 
+
+
+
+
+def process_offer_retry(r, routing, msg):
+    """Manually requeue an unconfirmed P, without creating a new offer.
+
+    Two RF copies are queued as in the initial transmission.  The original
+    reply_id, packet ID, payload and receipt identity are unchanged.
+    """
+    if msg.get("type") != "ORDER_REPLY_RETRANSMIT":
+        return
+
+    offer_id = str(msg.get("offer_id") or "")
+    ask_pkt_id = str(msg.get("ask_pkt_id") or "")
+    order_id = str(msg.get("order_id") or "")
+    if not offer_id or not ask_pkt_id or order_id != f"lora-{ask_pkt_id}":
+        raise ValueError("invalid retry offer/ASK/order identity")
+
+    offer_guard = f"lora:orders:reply_offer_tx:{offer_id}"
+    reply_id = r.get(offer_guard)
+    if not reply_id:
+        raise ValueError(f"original REPLY(P) not queued: offer={offer_id}")
+
+    raw = r.get(f"lora:orders:reply_sent:{reply_id}")
+    if not raw:
+        raise ValueError(f"original sent REPLY(P) not found: {reply_id}")
+    sent = json.loads(raw)
+    if (str(sent.get("offer_id")) != offer_id
+            or str(sent.get("ask_pkt_id")) != ask_pkt_id
+            or str(sent.get("responder_node")) != str(config.OWN_ID)
+            or str(sent.get("reply_id")) != reply_id):
+        raise ValueError("retry identity mismatch")
+
+    # A C may be in Redis before SQLite synchronization has run.
+    if r.exists(f"lora:orders:receipt_received:{reply_id}"):
+        print(f"[ORDER-REPLY-RETRY-SKIP] already received C: {reply_id}", flush=True)
+        return
+
+    payload_hex = sent.get("payload_hex")
+    if not isinstance(payload_hex, str) or not payload_hex:
+        # Older offers made with pre-step4 code have no saved payload.
+        # Refuse rather than synthesize a different radio packet implicitly.
+        raise ValueError("original P has no payload_hex; use a newly created offer")
+
+    packet = decode_payload_hex(payload_hex)
+    if (packet is None or packet.msg_type != "REPLY"
+            or packet.pkt_id != ask_pkt_id
+            or not packet.data_id.startswith("P")):
+        raise ValueError("stored retransmission packet invalid")
+
+    cooldown_key = f"lora:orders:reply_retry_cooldown:{reply_id}"
+    if not r.set(cooldown_key, "1", nx=True, ex=7):
+        print(f"[ORDER-REPLY-RETRY-SKIP] cooldown reply={reply_id}", flush=True)
+        return
+    try:
+        with r.pipeline(transaction=True) as tx:
+            tx.lpush(config.REDIS_RAW_TX, payload_hex, payload_hex)
+            tx.execute()
+    except Exception:
+        r.delete(cooldown_key)
+        raise
+
+    # Do not alter the offer mapping, reply identity or order quantities.
+    print(f"[ORDER-REPLY-RETRY-QUEUED] reply={reply_id} copies=2", flush=True)
 
 
 
@@ -323,14 +391,51 @@ def process_receipt(r, routing, msg):
         print(f"[ORDER-RECEIPT-DUP] reply={reply_id}", flush=True)
         return
     try:
-        # Same encoded receipt REPLY(C) twice; guard prevents duplicate business events.
-        r.lpush(config.REDIS_RAW_TX, payload.hex(), payload.hex())
+        # Persist the exact C packet for safe retransmission; do not generate
+        # a second physical receipt event or a new reply identity.
+        with r.pipeline(transaction=True) as tx:
+            tx.set(f"lora:orders:receipt_payload:{reply_id}", payload.hex())
+            tx.lpush(config.REDIS_RAW_TX, payload.hex(), payload.hex())
+            tx.execute()
     except Exception:
         r.delete(guard)
         raise
     routing.mark_sent(packet)
     print(f"[ORDER-RECEIPT-QUEUED] reply={reply_id} received={received} to={responder} bytes={len(payload)} copies=2", flush=True)
 
+
+
+def process_receipt_retry(r, routing, msg):
+    """Requeue an existing C for which the requester reported physical receipt."""
+    if msg.get("type") != "ORDER_RECEIPT_RETRANSMIT":
+        return
+    reply_id = str(msg.get("reply_id") or "")
+    ask_id = str(msg.get("ask_pkt_id") or "")
+    if (not reply_id or not ask_id or not reply_id.startswith(f"{ask_id}:")
+            or not ask_id.startswith(f"{config.OWN_ID}-")
+            or msg.get("order_id") != str(json.loads(
+                r.get(f"lora:orders:outgoing:{ask_id}") or "{}"
+            ).get("order_id"))):
+        raise ValueError("invalid receipt retransmission identity")
+    if not r.exists(f"lora:orders:receipt_tx:{reply_id}"):
+        raise ValueError("original receipt(C) was not queued")
+    payload_hex = r.get(f"lora:orders:receipt_payload:{reply_id}")
+    if not payload_hex:
+        raise ValueError("old receipt has no stored payload_hex; retry unavailable")
+    packet = decode_payload_hex(payload_hex)
+    if (packet is None or packet.pkt_id != ask_id
+            or packet.msg_type != "REPLY" or not packet.data_id.startswith("C")):
+        raise ValueError("invalid stored receipt(C) packet")
+    cooldown_key = f"lora:orders:receipt_retry_cooldown:{reply_id}"
+    if not r.set(cooldown_key, "1", ex=7, nx=True):
+        print(f"[ORDER-RECEIPT-RETRY-SKIP] cooldown reply={reply_id}", flush=True)
+        return
+    try:
+        r.lpush(config.REDIS_RAW_TX, payload_hex, payload_hex)
+    except Exception:
+        r.delete(cooldown_key)
+        raise
+    print(f"[ORDER-RECEIPT-RETRY-QUEUED] reply={reply_id} copies=2", flush=True)
 
 
 def decode_payload_hex(payload_hex: str):
@@ -490,14 +595,20 @@ def main():
                 continue
             if channel == OFFER_CHANNEL:
                 try:
-                    process_offer(r, routing, event)
+                    if event.get("type") == "ORDER_REPLY_RETRANSMIT":
+                        process_offer_retry(r, routing, event)
+                    else:
+                        process_offer(r, routing, event)
                 except Exception as exc:
                     print(f"[ORDER-REPLY-ERR] {type(exc).__name__}: {exc}", flush=True)
                 continue
 
             if channel == RECEIPT_CHANNEL:
                 try:
-                    process_receipt(r, routing, event)
+                    if event.get("type") == "ORDER_RECEIPT_RETRANSMIT":
+                        process_receipt_retry(r, routing, event)
+                    else:
+                        process_receipt(r, routing, event)
                 except Exception as exc:
                     print(f"[ORDER-RECEIPT-ERR] {type(exc).__name__}: {exc}", flush=True)
                 continue
