@@ -12,10 +12,14 @@ MAX_PACKET_BYTES = 50
 # Wire-only marker for compact REPLY position notifications.
 # Application-level msg_type remains "REPLY" and data_id remains "POS".
 POS_REPLY_TYPE_BYTE = 2
-RPOS_REPLY_TYPE_BYTE = 4  # Compact position from a fixed RELAY
 
 # Coastal patrol detection notification.
 DETECTION_TYPE_BYTE = 3
+
+# Detection category is appended as one byte in the compact DETECTION frame.
+# Legacy 3-byte-type frames without a category remain decodable as "DET".
+DETECTION_CATEGORY_CODES = {"PERS": 1, "CRAK": 2, "TREE": 3}
+DETECTION_CODE_CATEGORIES = {v: k for k, v in DETECTION_CATEGORY_CODES.items()}
 
 
 @dataclass
@@ -45,8 +49,8 @@ class Packet:
         # Layout: type(1), pkt_id_len(1), pkt_id(variable),
         #         start_bit_len(1), start_bst(10), ttl(1).
         # goal_bst, goal_bit_len, data_id and distance are omitted on wire.
-        if (self.msg_type == "REPLY" and self.data_id in ("POS", "RPOS")) or (
-            self.msg_type == "DETECTION" and self.data_id == "DET"
+        if (self.msg_type == "REPLY" and self.data_id == "POS") or (
+            self.msg_type == "DETECTION" and self.data_id in ("DET", *DETECTION_CATEGORY_CODES)
         ):
             pkt_id_bytes = self.pkt_id.encode("utf-8")
 
@@ -65,8 +69,7 @@ class Packet:
             packet = (
                 bytes([
                     POS_REPLY_TYPE_BYTE
-                    if self.msg_type == "REPLY" and self.data_id == "POS"
-                    else RPOS_REPLY_TYPE_BYTE if self.msg_type == "REPLY"
+                    if self.msg_type == "REPLY"
                     else DETECTION_TYPE_BYTE,
                     len(pkt_id_bytes),
                 ])
@@ -75,6 +78,9 @@ class Packet:
                 + self.start_bst.to_bytes(BST_BYTES, "big")
                 + bytes([self.ttl])
             )
+
+            if self.msg_type == "DETECTION" and self.data_id != "DET":
+                packet += bytes([DETECTION_CATEGORY_CODES[self.data_id]])
 
             if len(packet) > MAX_PACKET_BYTES:
                 raise ValueError(
@@ -211,14 +217,20 @@ class Packet:
             if data[0] in (
                 POS_REPLY_TYPE_BYTE,
                 DETECTION_TYPE_BYTE,
-                RPOS_REPLY_TYPE_BYTE,
             ):
                 if len(data) < 15:
                     return None
 
                 pkt_id_len = data[1]
 
-                if pkt_id_len < 1 or len(data) != 14 + pkt_id_len:
+                if pkt_id_len < 1:
+                    return None
+                is_detection = data[0] == DETECTION_TYPE_BYTE
+                legacy_size = 14 + pkt_id_len
+                if is_detection:
+                    if len(data) not in (legacy_size, legacy_size + 1):
+                        return None
+                elif len(data) != legacy_size:
                     return None
 
                 pkt_id = data[
@@ -240,11 +252,12 @@ class Packet:
                     "big"
                 )
 
-                ttl = data[-1]
-
-                is_detection = (
-                    data[0] == DETECTION_TYPE_BYTE
-                )
+                ttl = data[legacy_size - 1]
+                detection_data_id = "DET"
+                if is_detection and len(data) == legacy_size + 1:
+                    detection_data_id = DETECTION_CODE_CATEGORIES.get(data[-1])
+                    if detection_data_id is None:
+                        return None
 
                 return cls(
                     msg_type=(
@@ -258,9 +271,9 @@ class Packet:
                     start_bst=start_bst,
                     start_bit_len=start_bit_len,
                     data_id=(
-                        "DET"
+                        detection_data_id
                         if is_detection
-                        else "RPOS" if data[0] == RPOS_REPLY_TYPE_BYTE else "POS"
+                        else "POS"
                     ),
                     ttl=ttl,
                     distance=0.0,
@@ -489,4 +502,3 @@ def make_reply_packet(
         ttl=ttl,
         distance=distance,
     )
-
