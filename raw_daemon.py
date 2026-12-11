@@ -3,12 +3,15 @@
 
 import json
 import time
+import sqlite3
+from pathlib import Path
 
 import redis
 
 import config
 from radio_factory import create_radio
 from slotted_aloha import SlottedAloha
+from packet import Packet
 
 
 def now_ms() -> int:
@@ -21,6 +24,79 @@ def json_dumps(obj) -> str:
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+# Each node owns its own SQLite database. A configurable absolute path also
+# works when raw-daemon runs as a systemd service with a different CWD.
+TX_LOG_DB_PATH = Path(
+    getattr(config, "TX_LOG_DB_PATH", str(Path(__file__).resolve().parent / "tx_logs.db"))
+).expanduser()
+
+
+def open_tx_log():
+    try:
+        TX_LOG_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(str(TX_LOG_DB_PATH), timeout=3, isolation_level=None)
+        connection.execute("PRAGMA busy_timeout = 3000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS packet_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ms INTEGER NOT NULL,
+                node_id TEXT NOT NULL,
+                direction TEXT NOT NULL DEFAULT 'TX' CHECK(direction = 'TX'),
+                packet_id TEXT,
+                packet_type TEXT,
+                data_id TEXT,
+                ttl INTEGER,
+                frame INTEGER,
+                slot INTEGER,
+                tx_slot INTEGER,
+                payload_hex TEXT NOT NULL,
+                payload_len INTEGER NOT NULL,
+                tx_success INTEGER NOT NULL CHECK(tx_success IN (0, 1)),
+                tx_error TEXT
+            )
+        """)
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_packet_logs_pid ON packet_logs(packet_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_packet_logs_time ON packet_logs(timestamp_ms)")
+        print(f"[TX-LOG] SQLite enabled path={TX_LOG_DB_PATH}", flush=True)
+        return connection
+    except sqlite3.Error as exc:
+        print(f"[TX-LOG-ERROR] SQLite unavailable: {exc}", flush=True)
+        return None
+
+
+def save_tx_log(connection, payload, state, success, tx_error, timestamp_ms):
+    # No RX events and no queued-but-not-attempted packets are logged.
+    if connection is None:
+        return
+    packet_id = packet_type = data_id = ttl = None
+    try:
+        packet = Packet.decode(payload)
+        if packet is not None:
+            packet_id = packet.pkt_id
+            packet_type = packet.msg_type
+            data_id = packet.data_id
+            ttl = packet.ttl
+    except Exception as exc:
+        print(f"[TX-LOG-WARN] decode failed: {exc}", flush=True)
+
+    try:
+        connection.execute("""
+            INSERT INTO packet_logs
+            (timestamp_ms, node_id, direction, packet_id, packet_type, data_id, ttl,
+             frame, slot, tx_slot, payload_hex, payload_len, tx_success, tx_error)
+            VALUES (?, ?, 'TX', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            timestamp_ms, str(config.NODE_ID), packet_id, packet_type, data_id, ttl,
+            state.get("frame"), state.get("current_slot"), state.get("tx_slot"),
+            payload.hex(), len(payload), int(bool(success)), tx_error,
+        ))
+    except sqlite3.Error as exc:
+        # Logging is best effort, and must not stop packet forwarding.
+        print(f"[TX-LOG-ERROR] could not write: {exc}", flush=True)
 
 
 def main():
@@ -49,6 +125,11 @@ def main():
         tx_start_window_sec=getattr(config, "TX_START_WINDOW_SEC", None),
     )
 
+
+    # ============================================================
+    # Local TX history (SQLite, never records RX)
+    # ============================================================
+    tx_log_conn = open_tx_log()
 
     # ============================================================
     # LoRa
@@ -286,10 +367,20 @@ def main():
                             # Binary LoRa送信
                             # -------------------------
 
-                            ok = (
-                                radio.send_binary_payload(
-                                    tx_payload
-                                )
+                            tx_error = None
+                            tx_started_at_ms = now_ms()
+                            try:
+                                ok = radio.send_binary_payload(tx_payload)
+                            except Exception as exc:
+                                ok = False
+                                tx_error = f"{type(exc).__name__}: {exc}"
+                                print(f"[RAW-TX-ERROR] {tx_error}", flush=True)
+
+                            sent_at_ms = now_ms()
+                            save_tx_log(
+                                tx_log_conn, tx_payload, aloha_state,
+                                success=ok, tx_error=tx_error,
+                                timestamp_ms=tx_started_at_ms,
                             )
 
 
@@ -332,7 +423,7 @@ def main():
                                         ],
 
                                     "sent_at_ms":
-                                        now_ms(),
+                                        sent_at_ms,
                                 })
                             )
 
@@ -422,6 +513,8 @@ def main():
 
     finally:
 
+        if tx_log_conn is not None:
+            tx_log_conn.close()
         radio.close()
 
 
