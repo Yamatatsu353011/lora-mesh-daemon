@@ -948,7 +948,7 @@ class Routing:
             他ノードの検出通知は処理しない。
         """
 
-        if packet.data_id != "DET":
+        if packet.data_id not in ("PERS", "CRAK", "TREE"):
             print(
                 f"[DETECTION-DROP] invalid data={packet.data_id!r}",
                 flush=True,
@@ -1025,7 +1025,11 @@ class Routing:
             "lon": lon,
             "bst_id_int": str(packet.start_bst),
             "bst_bit_len": packet.start_bit_len,
-            "detected_type": "unknown",
+            "detected_type": {
+                "PERS": "person",
+                "CRAK": "crack",
+                "TREE": "tree",
+            }[packet.data_id],
             "received_at": time.time(),
             "source": "LORA_DETECTION",
         }
