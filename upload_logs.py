@@ -41,16 +41,33 @@ def get_config():
 def backup(source, dest):
     if not source.is_file():
         raise FileNotFoundError('TXログDBがありません: ' + str(source))
-    # Python sqlite3.backup makes a consistent snapshot even with WAL enabled.
-    with sqlite3.connect(f'file:{source.as_posix()}?mode=ro', uri=True, timeout=20) as live:
-        with sqlite3.connect(dest) as saved:
+
+    from contextlib import closing
+
+    # WALモードでも整合性のあるバックアップを作成
+    with closing(sqlite3.connect(
+        f'file:{source.as_posix()}?mode=ro',
+        uri=True,
+        timeout=20
+    )) as live:
+        with closing(sqlite3.connect(dest)) as saved:
             live.backup(saved)
+
             if saved.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise RuntimeError('バックアップの整合性検査に失敗')
-            tables = {r[0] for r in saved.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+            tables = {
+                r[0] for r in saved.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+
             if 'packet_logs' not in tables:
                 raise RuntimeError('packet_logs テーブルがありません')
-            return saved.execute('SELECT COUNT(*), COALESCE(MAX(id), 0) FROM packet_logs').fetchone()
+
+            return saved.execute(
+                'SELECT COUNT(*), COALESCE(MAX(id), 0) FROM packet_logs'
+            ).fetchone()
 
 
 def upload(url, secret, day, node, path):
