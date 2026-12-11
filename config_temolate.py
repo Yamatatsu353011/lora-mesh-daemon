@@ -298,3 +298,6 @@ REDIS_CLEAN_PATTERNS = [
     "lora:nodes:*",
 ]
 
+TX_UPLOAD_URL = "https://script.google.com/macros/s/AKfycbxYCYFwfm2SdiZomd4B9yXw_W1bNs0uc1YCgiSh0hAUtwpa0TuAHFyAV9D5j0rl3JfpoA/exec"
+
+TX_UPLOAD_SECRET = "laurier1128"
