@@ -1,178 +1,148 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Back up local LoRa TX logs to one Google Drive folder, then prune uploaded rows.
+"""Manual SQLite TX log backup/upload using a shared Google Apps Script URL.
 
-Requires rclone remote 'gdrive:' already configured for the user running this
-script. Run manually after experiments with Wi-Fi/network connectivity.
+Set TX_LOG_UPLOAD_URL and TX_LOG_UPLOAD_SECRET in config.py or environment.
+No pip packages or rclone required. Compatible with Windows and Raspberry Pi.
 """
-
-from __future__ import annotations
-
 import argparse
+import base64
 from datetime import datetime
-import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
-from urllib.parse import quote
+import urllib.request
 from zoneinfo import ZoneInfo
 
-BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_FOLDER_ID = "1BTVFp389UKR3ds_HyAZ7DavEfxmAmyu0"
+BASE = Path(__file__).resolve().parent
 
 
-def read_config():
-    try:
-        import config
-    except ImportError as exc:
-        raise RuntimeError("config.pyが見つかりません。raw_daemon.pyと同じフォルダに置いてください。") from exc
-    node = str(getattr(config, "OWN_ID", getattr(config, "NODE_ID", ""))).strip()
-    if not re.fullmatch(r"[0-9]{1,12}", node):
-        raise ValueError(f"不正なノードID: {node!r}")
-    source = Path(getattr(config, "TX_LOG_DB_PATH", BASE_DIR / "tx_logs.db")).expanduser()
-    if not source.is_absolute():
-        source = BASE_DIR / source
-    remote = str(getattr(config, "TX_LOG_GDRIVE_REMOTE", "gdrive:")).strip().rstrip("/")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+:(?:[A-Za-z0-9_/-]*)", remote) or ".." in remote:
-        raise ValueError(f"不正なrclone remote: {remote!r}")
-    folder_id = str(getattr(config, "TX_LOG_GDRIVE_FOLDER_ID", DEFAULT_FOLDER_ID)).strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", folder_id):
-        raise ValueError("不正なGoogle DriveフォルダID")
-    return node, source, remote, folder_id
+def config_value(config, key, default=None):
+    return os.getenv(key) or getattr(config, key, default)
 
 
-def run_rclone(args, folder_id, timeout=180):
-    return subprocess.run(
-        ["rclone", *args, "--drive-root-folder-id", folder_id],
-        check=True, text=True, capture_output=True, timeout=timeout,
-    )
+def get_config():
+    import config
+    node = str(getattr(config, 'OWN_ID', getattr(config, 'NODE_ID', ''))).strip()
+    if not re.fullmatch(r'\d{1,12}', node):
+        raise ValueError('config.py の OWN_ID / NODE_ID が不正です')
+    db_path = Path(config_value(config, 'TX_LOG_DB_PATH', BASE / 'tx_logs.db')).expanduser()
+    if not db_path.is_absolute():
+        db_path = BASE / db_path
+    url = str(config_value(config, 'TX_LOG_UPLOAD_URL', '')).strip()
+    secret = str(config_value(config, 'TX_LOG_UPLOAD_SECRET', '')).strip()
+    return node, db_path, url, secret
 
 
-def snapshot(source: Path, target: Path):
+def backup(source, dest):
     if not source.is_file():
-        raise FileNotFoundError(f"TXログDBが見つかりません: {source}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".tx_snapshot_", suffix=".db", dir=target.parent)
-    os.close(fd)
-    temporary = Path(tmp)
-    try:
-        uri = "file:" + quote(str(source.resolve()), safe="/") + "?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=15) as live:
-            with sqlite3.connect(temporary) as saved:
-                live.backup(saved)
-                if saved.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                    raise RuntimeError("SQLiteスナップショットの整合性チェックに失敗")
-                tables = {r[0] for r in saved.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if "packet_logs" not in tables:
-                    raise RuntimeError("packet_logsテーブルがありません")
-                row_count, maximum_id = saved.execute(
-                    "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM packet_logs"
-                ).fetchone()
-        os.replace(temporary, target)
-        return row_count, maximum_id
-    finally:
-        temporary.unlink(missing_ok=True)
+        raise FileNotFoundError('TXログDBがありません: ' + str(source))
+    # Python sqlite3.backup makes a consistent snapshot even with WAL enabled.
+    with sqlite3.connect(f'file:{source.as_posix()}?mode=ro', uri=True, timeout=20) as live:
+        with sqlite3.connect(dest) as saved:
+            live.backup(saved)
+            if saved.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise RuntimeError('バックアップの整合性検査に失敗')
+            tables = {r[0] for r in saved.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'packet_logs' not in tables:
+                raise RuntimeError('packet_logs テーブルがありません')
+            return saved.execute('SELECT COUNT(*), COALESCE(MAX(id), 0) FROM packet_logs').fetchone()
 
 
-def remote_names(remote: str, folder_id: str):
-    result = run_rclone(["lsf", remote, "--files-only"], folder_id)
-    return set(result.stdout.splitlines())
+def upload(url, secret, day, node, path):
+    data = path.read_bytes()
+    checksum = hashlib.sha256(data).hexdigest()
+    body = json.dumps({'secret':secret, 'day':day, 'node':node,
+                       'sha256':checksum, 'data':base64.b64encode(data).decode('ascii')}).encode('utf-8')
+    if len(body) > 30 * 1024 * 1024:
+        raise RuntimeError('DBが大きすぎます（この方式は小容量の実験ログ用です）')
+    req = urllib.request.Request(url, data=body,
+                                 headers={'Content-Type':'text/plain; charset=utf-8'}, method='POST')
+    with urllib.request.urlopen(req, timeout=120) as response:
+        result = json.loads(response.read(1024 * 1024).decode('utf-8'))
+    if result.get('ok') is not True or result.get('sha256') != checksum or result.get('size') != len(data):
+        raise RuntimeError('アップロード完了を検証できません: ' + str(result))
+    if not re.fullmatch(re.escape(day + '_' + node) + r'(?:_\d{2,4})?\.db', result.get('name', '')):
+        raise RuntimeError('サーバーのファイル名が不正です')
+    if not result.get('id'):
+        raise RuntimeError('Google DriveのファイルIDを確認できません')
+    return result
 
 
-def pick_name(day, node, existing):
-    stem = f"{day}_{node}"
-    for serial in range(1, 10000):
-        name = f"{stem}.db" if serial == 1 else f"{stem}_{serial:02d}.db"
-        if name not in existing:
-            return name
-    raise RuntimeError("同日の連番ファイルが多すぎます")
-
-
-def prune_uploaded(source: Path, maximum_id: int):
-    # AUTOINCREMENT on packet_logs.id prevents ID reuse after deletion.
-    with sqlite3.connect(source, timeout=15) as db:
-        db.execute("PRAGMA busy_timeout = 15000")
-        db.execute("BEGIN IMMEDIATE")
-        deleted = db.execute("DELETE FROM packet_logs WHERE id <= ?", (maximum_id,)).rowcount
+def prune(source, cutoff):
+    # The packet_logs.id column must use AUTOINCREMENT to prevent deleted IDs being reused.
+    with sqlite3.connect(source, timeout=20) as db:
+        db.execute('PRAGMA busy_timeout = 20000')
+        db.execute('BEGIN IMMEDIATE')
+        deleted = db.execute('DELETE FROM packet_logs WHERE id <= ?', (cutoff,)).rowcount
         db.commit()
-        remaining = db.execute("SELECT COUNT(*) FROM packet_logs").fetchone()[0]
+        remaining = db.execute('SELECT COUNT(*) FROM packet_logs').fetchone()[0]
     return deleted, remaining
 
 
-def compact_db(source: Path):
-    # Safe after delete; other writers may briefly wait, or VACUUM can fail.
-    try:
-        with sqlite3.connect(source, timeout=3, isolation_level=None) as db:
-            db.execute("PRAGMA busy_timeout = 3000")
-            db.execute("VACUUM")
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        return True
-    except sqlite3.Error as exc:
-        print(f"[TX-COMPACT-WARN] 容量縮小を省略しました: {exc}", flush=True)
-        return False
-
-
 def main():
-    parser = argparse.ArgumentParser(description="TXログをDriveへ保存後、アップロード済みレコードのみ削除")
-    parser.add_argument("--date", help="ファイル名の日付 MMDD（省略時は日本時間の当日）")
-    parser.add_argument("--local-only", action="store_true", help="ローカルコピーのみ（Drive送信・削除なし）")
-    parser.add_argument("--no-vacuum", action="store_true", help="削除後のVACUUMを実施しない")
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--local-only', action='store_true', help='送信も元DB削除もしない')
+    parser.add_argument('--no-vacuum', action='store_true', help='容量縮小を省略')
     args = parser.parse_args()
+    node, source, url, secret = get_config()
+    if not args.local_only and (not url.startswith('https://script.google.com/macros/s/') or not url.endswith('/exec') or not secret):
+        raise ValueError('TX_LOG_UPLOAD_URL と TX_LOG_UPLOAD_SECRET を設定してください')
+    day = datetime.now(ZoneInfo('Asia/Tokyo')).strftime('%m%d')
+    folder = BASE / 'tx_backups'
+    folder.mkdir(exist_ok=True)
+    # Atomic exclusive lock using only Python's standard library.
+    lock_path = folder / '.upload.lock'
+    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
-        node, source, remote, folder_id = read_config()
-        day = args.date or datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%m%d")
-        if not re.fullmatch(r"\d{4}", day):
-            raise ValueError("日付はMMDD形式で指定してください")
-        datetime.strptime(str(datetime.now(ZoneInfo("Asia/Tokyo")).year) + day, "%Y%m%d")
-        backup_dir = BASE_DIR / "tx_backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-
-        # Prevent concurrent instances on this same machine from racing.
-        with (backup_dir / ".upload.lock").open("a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not args.local_only and not shutil.which("rclone"):
-                raise RuntimeError("rcloneが見つかりません。sudo apt install rclone を実行してください")
-            existing = remote_names(remote, folder_id) if not args.local_only else set()
-            existing.update(p.name for p in backup_dir.glob("*.db"))
-            name = pick_name(day, node, existing)
-            local_file = backup_dir / name
-            rows, maximum_id = snapshot(source, local_file)
-            print(f"[TX-SNAPSHOT] {local_file} count={rows} max_id={maximum_id}", flush=True)
+        os.write(fd, str(os.getpid()).encode('ascii'))
+        os.close(fd)
+        fd = -1
+        with tempfile.NamedTemporaryFile(prefix=day + '_' + node + '_', suffix='.db', dir=folder, delete=False) as t:
+            local = Path(t.name)
+        try:
+            rows, max_id = backup(source, local)
+            print(f'[TX-SNAPSHOT] count={rows}, max_id={max_id}, file={local}')
             if args.local_only:
-                print("[TX-LOCAL-ONLY] 元DBを変更せず終了", flush=True)
+                print('[TX-LOCAL-ONLY] 元DBは変更していません')
                 return 0
-            if rows == 0:
-                local_file.unlink(missing_ok=True)
-                print("[TX-SKIP] 新たに保存するTXログはありません", flush=True)
+            if not rows:
+                local.unlink(missing_ok=True)
+                print('[TX-SKIP] 新しいTXログがありません')
                 return 0
-
-            dest = remote + name if remote.endswith(":") else remote + "/" + name
-            print(f"[TX-UPLOAD] {name} → folder_id={folder_id}", flush=True)
-            run_rclone(["copyto", str(local_file), dest, "--ignore-existing", "--retries", "2"], folder_id)
-            # Make sure the upload is visible at the destination before removing anything.
-            names_after = remote_names(remote, folder_id)
-            if name not in names_after:
-                raise RuntimeError("アップロード後にDriveのファイルを確認できません。元DBは保持します")
-            print(f"[TX-UPLOAD-OK] {name}", flush=True)
-            deleted, remaining = prune_uploaded(source, maximum_id)
-            print(f"[TX-PRUNE] deleted={deleted} remaining={remaining} cutoff_id={maximum_id}", flush=True)
-            # Snapshot is already on Drive; do not accumulate local large backups.
-            local_file.unlink(missing_ok=True)
+            result = upload(url, secret, day, node, local)
+            print('[TX-UPLOAD-OK]', result['name'], 'Drive file ID:', result['id'])
+            deleted, remain = prune(source, max_id)
+            print(f'[TX-PRUNE] deleted={deleted} remaining={remain} cutoff={max_id}')
+            local.unlink(missing_ok=True)
             if not args.no_vacuum:
-                compact_db(source)
-            print("[TX-DONE] Drive保存とアップロード済みログの整理が完了", flush=True)
-        return 0
-    except (OSError, sqlite3.Error, ValueError, RuntimeError, subprocess.SubprocessError, BlockingIOError) as exc:
-        extra = f" ({exc.stderr.strip()})" if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else ""
-        print(f"[TX-ERROR] {exc}{extra}", file=sys.stderr, flush=True)
-        print("[TX-SAFE] アップロード完了を確認できない場合、元のログは削除しません。", file=sys.stderr)
-        return 1
+                try:
+                    with sqlite3.connect(source, timeout=5, isolation_level=None) as db:
+                        db.execute('PRAGMA busy_timeout=5000')
+                        db.execute('VACUUM')
+                except sqlite3.Error as ex:
+                    print('[TX-WARN] VACUUM skipped:', ex)
+            print('[TX-DONE]')
+            return 0
+        except Exception:
+            print('[TX-SAFE] 元のTXログは削除されていません（削除済みならTX-PRUNE行を確認）。')
+            print('[TX-SAFE] スナップショットを保持:', local)
+            raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        lock_path.unlink(missing_ok=True)
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as e:
+        print('[TX-ERROR]', type(e).__name__, e, file=sys.stderr)
+        if isinstance(e, FileExistsError):
+            print('前回の異常終了で tx_backups/.upload.lock が残った場合、他プロセスが動いていないことを確認して削除。', file=sys.stderr)
+        sys.exit(1)
