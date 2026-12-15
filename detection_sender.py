@@ -23,6 +23,14 @@ DETECTION_DATA_IDS = {
     "tree": "TREE",
 }
 
+# YOLO application category number -> existing LoRa category.
+# Add future categories here after updating packet.py and routing.py as needed.
+DETECTION_TYPE_NUMBERS = {
+    1: "person",
+    2: "crack",
+    3: "tree",
+}
+
 
 def _base36(value: int) -> str:
     alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -35,16 +43,23 @@ def _base36(value: int) -> str:
     return "".join(reversed(digits))
 
 
-def send_detection(detection_type="person", redis_client=None, use_dummy=None):
+def send_detection(detection_type=1, redis_client=None, use_dummy=None):
     """検出を送信キューへ登録。成功時はpacket ID、スキップ時はNone。
 
     use_dummy=None は config.USE_DUMMY_GPS に従う。
     use_dummy=True は検証用固定座標を使用する。
     この関数は無線到達確認を行わない。YOLO 側で検出成立時に呼ぶ。
     """
-    detection_type = str(detection_type).strip().lower()
+    # Accept 1/2/3 (including CLI strings) and legacy person/crack/tree.
+    input_type = str(detection_type).strip().lower()
+    if input_type.isdecimal():
+        detection_type = DETECTION_TYPE_NUMBERS.get(int(input_type))
+    else:
+        detection_type = input_type
     if detection_type not in DETECTION_DATA_IDS:
-        raise ValueError(f"Unknown detection_type: {detection_type!r}; use person, crack, tree")
+        raise ValueError(
+            f"Unknown detection_type: {input_type!r}; use 1/2/3 or person/crack/tree"
+        )
 
     r = redis_client or redis.Redis(
         host=config.REDIS_HOST,
@@ -139,7 +154,11 @@ def send_detection(detection_type="person", redis_client=None, use_dummy=None):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Queue LoRa detection event")
-    parser.add_argument("detection_type", choices=DETECTION_DATA_IDS, help="Detected category")
+    parser.add_argument(
+        "detection_type",
+        help="Detection category number: 1=person, 2=crack, 3=tree (names also accepted)",
+    )
     parser.add_argument("--dummy", action="store_true", help="Use config dummy coordinates")
     args = parser.parse_args()
     send_detection(args.detection_type, use_dummy=True if args.dummy else None)
+
