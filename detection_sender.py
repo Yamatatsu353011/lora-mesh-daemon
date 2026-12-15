@@ -14,7 +14,7 @@ from packet import Packet
 
 GPS_MAX_AGE_SEC = 15.0
 DETECTION_TTL = 10
-DETECTION_COOLDOWN_SEC = 5.0
+DETECTION_COOLDOWN_SEC = 5
 
 # Input category -> on-wire data_id (one-byte code in compact DETECTION packet).
 DETECTION_DATA_IDS = {
