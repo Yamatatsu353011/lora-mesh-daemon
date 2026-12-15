@@ -2,7 +2,7 @@
 
 TX is logged only after a physical radio send attempt on every node role.
 RX is logged to SQLite on BASE only, after Packet.decode succeeds.
-RELAY stores immediate-hop metadata with its TX rows, where available.
+RELAY and MOBILE do not persist RX rows; BASE persists RX rows.
 Redis RX/event handling remains unchanged on ALL roles for mesh forwarding.
 """
 import json
@@ -38,55 +38,8 @@ def node_role() -> str:
     return role
 
 
-# RX-to-TX association is internal bookkeeping; no RELAY RX rows are persisted.
-# Key: (pkt_id, msg_type, data_id, expected_forward_ttl).
-# Values are the most recently observed direct-RF-hop metadata.
-# This cache is bounded, aged out, and cannot recover hop IDs if the radio
-# does not expose last_rx_hop_id or if the raw daemon is restarted in between.
-RELAY_HOP_TTL_SEC = 300
-RELAY_HOP_CACHE_LIMIT = 4096
-relay_forward_hops = {}
-
-
-def remember_relay_rx(payload: bytes, rx_info: dict) -> None:
-    try:
-        packet = Packet.decode(payload)
-        if packet is None or packet.ttl <= 0:
-            return
-        key = (packet.pkt_id, packet.msg_type, packet.data_id, packet.ttl - 1)
-        relay_forward_hops[key] = {
-            "time": time.monotonic(),
-            "hop_sender_id": (str(rx_info["hop_sender_id"])
-                              if rx_info.get("hop_sender_id") is not None else None),
-            "hop_seq": rx_info.get("hop_seq"),
-            "rssi_dbm": rx_info.get("rssi_dbm"),
-        }
-        if len(relay_forward_hops) > RELAY_HOP_CACHE_LIMIT:
-            cutoff = time.monotonic() - RELAY_HOP_TTL_SEC
-            for old_key, value in list(relay_forward_hops.items()):
-                if value["time"] < cutoff:
-                    relay_forward_hops.pop(old_key, None)
-            while len(relay_forward_hops) > RELAY_HOP_CACHE_LIMIT:
-                relay_forward_hops.pop(next(iter(relay_forward_hops)))
-    except Exception as exc:
-        print(f"[RELAY-HOP-WARN] unable to correlate RX: {exc}", flush=True)
-
-
-def relay_tx_hop(packet):
-    if node_role() != "RELAY" or packet is None:
-        return None
-    key = (packet.pkt_id, packet.msg_type, packet.data_id, packet.ttl)
-    info = relay_forward_hops.get(key)
-    if info is None:
-        return None
-    if time.monotonic() - info["time"] > RELAY_HOP_TTL_SEC:
-        relay_forward_hops.pop(key, None)
-        return None
-    return info
-
-
 def open_tx_log():
-    """Keep TX schema, add optional hop columns, and preserve BASE RX schema."""
+    """Keep existing TX schema and BASE RX schema; never erase old logs."""
     try:
         TX_LOG_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(str(TX_LOG_DB_PATH), timeout=3, isolation_level=None)
@@ -112,15 +65,6 @@ def open_tx_log():
                 tx_error TEXT
             )
         """)
-        # Existing SQLite files keep their previous rows and gain nullable columns.
-        current_columns = {row[1] for row in connection.execute("PRAGMA table_info(packet_logs)")}
-        for col, col_type in (
-            ("hop_sender_id", "TEXT"),
-            ("hop_seq", "INTEGER"),
-            ("rssi_dbm", "REAL"),
-        ):
-            if col not in current_columns:
-                connection.execute(f"ALTER TABLE packet_logs ADD COLUMN {col} {col_type}")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_packet_logs_pid ON packet_logs(packet_id)"
         )
@@ -163,7 +107,6 @@ def save_tx_log(connection, payload, state, success, tx_error, timestamp_ms):
     if connection is None:
         return
     packet_id = packet_type = data_id = ttl = None
-    packet = None
     try:
         packet = Packet.decode(payload)
         if packet is not None:
@@ -173,21 +116,16 @@ def save_tx_log(connection, payload, state, success, tx_error, timestamp_ms):
             ttl = packet.ttl
     except Exception as exc:
         print(f"[TX-LOG-WARN] decode failed: {exc}", flush=True)
-    hop = relay_tx_hop(packet)
     try:
         connection.execute("""
             INSERT INTO packet_logs
             (timestamp_ms, node_id, direction, packet_id, packet_type, data_id, ttl,
-             frame, slot, tx_slot, payload_hex, payload_len, tx_success, tx_error,
-             hop_sender_id, hop_seq, rssi_dbm)
-            VALUES (?, ?, 'TX', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             frame, slot, tx_slot, payload_hex, payload_len, tx_success, tx_error)
+            VALUES (?, ?, 'TX', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             timestamp_ms, str(config.NODE_ID), packet_id, packet_type, data_id, ttl,
             state.get("frame"), state.get("current_slot"), state.get("tx_slot"),
             payload.hex(), len(payload), int(bool(success)), tx_error,
-            hop.get("hop_sender_id") if hop else None,
-            hop.get("hop_seq") if hop else None,
-            hop.get("rssi_dbm") if hop else None,
         ))
     except sqlite3.Error as exc:
         print(f"[TX-LOG-ERROR] could not write: {exc}", flush=True)
@@ -205,14 +143,12 @@ def save_rx_log(connection, payload, rx_info):
         connection.execute("""
             INSERT INTO rx_packet_logs
             (timestamp_ms, node_id, direction, packet_id, packet_type, data_id, ttl,
-             payload_hex, payload_len, hop_sender_id, hop_seq, rssi_dbm)
-            VALUES (?, ?, 'RX', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             payload_hex, payload_len)
+            VALUES (?, ?, 'RX', ?, ?, ?, ?, ?, ?)
         """, (
             rx_info["received_at_ms"], str(config.NODE_ID),
             packet.pkt_id, packet.msg_type, packet.data_id, packet.ttl,
             payload.hex(), len(payload),
-            str(rx_info["hop_sender_id"]) if rx_info.get("hop_sender_id") is not None else None,
-            rx_info.get("hop_seq"), rx_info.get("rssi_dbm"),
         ))
     except sqlite3.Error as exc:
         print(f"[RX-LOG-ERROR] could not write: {exc}", flush=True)
@@ -259,34 +195,11 @@ def main():
                     "payload_hex": payload_hex,
                     "received_at_ms": now_ms(),
                 }
-                hop = getattr(radio, "last_rx_hop_id", None)
-                seq = getattr(radio, "last_rx_hop_seq", None)
-                rssi = getattr(radio, "last_rx_rssi_dbm", None)
-                if hop is not None:
-                    obj["hop_sender_id"] = hop
-                    obj["hop_seq"] = seq
-                if rssi is not None:
-                    obj["rssi_dbm"] = rssi
-                if hop is not None:
-                    r.set(
-                        f"lora:link:{config.NODE_ID}:{hop}",
-                        json_dumps({
-                            "receiver_node_id": config.NODE_ID,
-                            "hop_sender_id": hop,
-                            "hop_seq": seq,
-                            "rssi_dbm": rssi,
-                            "updated_at_ms": obj["received_at_ms"],
-                        }),
-                        ex=60,
-                    )
-
-                # BASE persists all decodable physical RX attempts.
-                # RELAY keeps only volatile hop metadata, used to annotate TX.
-                # MOBILE does not persist RX. All roles still deliver RX to Redis.
+                # BASE persists decodable physical RX attempts.
+                # RELAY and MOBILE do not persist RX rows.
+                # All roles still deliver RX to Redis for mesh forwarding.
                 if role == "BASE":
                     save_rx_log(tx_log_conn, payload, obj)
-                elif role == "RELAY":
-                    remember_relay_rx(payload, obj)
 
                 r.lpush(config.REDIS_RAW_RX, json_dumps(obj))
                 r.ltrim(config.REDIS_RAW_RX, 0, 99)
@@ -396,3 +309,4 @@ def main():
 if __name__ == "__main__":
     main()
 
+     
